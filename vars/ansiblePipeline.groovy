@@ -1,34 +1,70 @@
-def call(Map config) {
+def call(Map config = [:]) {
 
-    stage('Clone') {
-        git branch: config.branch,
-            url: config.repoUrl
-    }
+    def props = loadConfig(config.envFile ?: "config-prod.properties")
 
-    if (config.KEEP_APPROVAL_STAGE.toBoolean()) {
+    pipeline {
+        agent any
 
-        stage('User Approval') {
+        stages {
 
-            input(
-                message: "Approve deployment to ${config.ENVIRONMENT}?"
-            )
+            stage('Clone Repo') {
+                steps {
+                    echo "Cloning repo from ${config.repoUrl}"
+                    git url: config.repoUrl, branch: config.branch ?: "main"
+                }
+            }
+
+            stage('User Approval') {
+                when {
+                    expression { props.KEEP_APPROVAL_STAGE == "true" }
+                }
+                steps {
+                    input message: "Approve Kafka deployment for ${props.ENVIRONMENT}?"
+                }
+            }
+
+            stage('Run Ansible Playbook') {
+                steps {
+                    echo "Running Ansible for Kafka..."
+
+                    sh """
+                    ansible-playbook -i ${props.CODE_BASE_PATH}/inventory \
+                    ${props.CODE_BASE_PATH}/kafka-playbook.yml \
+                    -e env=${props.ENVIRONMENT}
+                    """
+                }
+            }
+
+        }
+
+        post {
+            success {
+                slackNotify("SUCCESS", props)
+            }
+
+            failure {
+                slackNotify("FAILED", props)
+            }
         }
     }
+}
 
-    stage('Playbook Execution') {
 
-        sh """
-        cd ${config.CODE_BASE_PATH}
+/* ---------------- HELPERS ---------------- */
 
-        ansible-playbook site.yml
-        """
-    }
+def loadConfig(fileName) {
+    def props = new Properties()
+    def file = libraryResource "config-prod.properties"
+    props.load(new StringReader(file))
+    return props
+}
 
-    stage('Notification') {
+def slackNotify(status, props) {
+    def color = status == "SUCCESS" ? "good" : "danger"
 
-        slackSend(
-            channel: "#${config.SLACK_CHANNEL_NAME}",
-            message: "${config.ACTION_MESSAGE}"
-        )
-    }
+    slackSend(
+        channel: props.SLACK_CHANNEL_NAME,
+        message: "${props.ACTION_MESSAGE} | ENV: ${props.ENVIRONMENT} | STATUS: ${status}",
+        color: color
+    )
 }
